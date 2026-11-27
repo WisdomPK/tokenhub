@@ -58,7 +58,7 @@
 
 - 额度数据：每次刷新（默认 60 秒）向 `https://opencode.ai/zen/go/v1/usage` 发送带 `Authorization: Bearer <key>` 的请求，解析 rolling（5小时）/ weekly（本周）/ monthly（本月）三项百分比与重置时间；单账号失败不影响其他账号。解析层区分“0”与“缺失”：null、空字符串、布尔值等不可用值不会被当成 0%；失败不会推进成功时间。
 - 当前账号：以 opencode 的 `auth.json`（默认 `~/.local/share/opencode/auth.json`）中的配置为准。启动或检测到文件变化时，若当前密钥不在账号池中则自动加入。程序默认只声明「已配置」，不把文件变化推断为运行时已生效。
-- 切换：优先调用插件提供的本机控制接口（127.0.0.1，随机端口 + 令牌）；接口超时先核对目标 `auth.json` 是否已含目标密钥——能确认才报成功，无法确认则返回“待确认”且不重复写文件；**仅接口不可达时才直接写 `auth.json`**（备份 + 原子替换 + 读回校验 + 失败回滚，仅修改 opencode-go 字段）；宿主接口返回非 2xx 拒绝时明确报失败，**不写认证文件**。**生效边界（实测）**：opencode 进程内会缓存已构建的模型客户端（缓存键不含凭据），auth 变更不会使缓存失效——切换仅更新认证文件，**需重启 opencode 后生效**，运行中的进程继续使用旧账号。
+- 切换：调用插件提供的本机控制接口（127.0.0.1，随机端口 + 令牌），由插件写 `auth.json`（备份 + 原子替换 + 读回校验 + 失败回滚，仅修改 opencode-go 字段）；V2 插件运行在 server 进程内，不再经宿主 HTTP 切换通道。接口不可达时程序直写 `auth.json`；接口超时先核对目标 `auth.json` 是否已含目标密钥——能确认才报成功，无法确认则返回“待确认”且不重复写文件。**生效边界**：切换仅更新认证文件，**需重启 opencode 后生效**（v1 实测；v2 下运行时是否热更新尚未单独实测）。
 - 插件生命周期：opencode 启动时加载插件，插件拉起 TokenHub.exe（互斥锁保证单实例）；opencode 退出时插件回收子进程；若父进程异常消失，额度条会自行退出。
 
 ## dsh 插件（dsh 分支）
@@ -73,7 +73,7 @@ dsh 插件位于 `dsh-tokenhub/`，仅在 dsh 分支提供；使用方式与桌�
 ## 测试与验证
 
 - Python：`python -m unittest discover -s tests -v`，249 项通过（桌面 API、认证文件、刷新状态、设置流程等）。
-- 桌面插件：`node plugin/smoke_test.mjs`，PASS；覆盖认证路径显式覆盖、BOM、回滚与宿主 API 超时核对等，仅使用本地临时文件/回环 stub，不访问外网。
+- 桌面插件：`node plugin/smoke_test.mjs`，PASS；覆盖 V2 默认导出形态、控制 API 鉴权与限流、BOM、文件回滚等，仅使用本地临时文件/回环 stub，不访问外网。
 - dsh 插件（dsh 分支）：在 `dsh-tokenhub` 下运行 `npm test`，共 398 项：host 151、client 116、usage-contract 68、account-concurrency 31、snapshot 32。
 - 上列为自动化结果；真实 opencode/dsh 宿主交互（真实切换、真实额度接口、多屏/DPI 等）需按宿主版本单独验收，不能由单测替代。
 
@@ -87,6 +87,6 @@ dsh 插件位于 `dsh-tokenhub/`，仅在 dsh 分支提供；使用方式与桌�
 
 ## 已知事项
 
-- opencode 未来若升级到 v2 插件 API（破坏性变更），插件 `plugin/tokenhub.ts` 需要按新语义迁移；额度条本体（Python 程序）不受影响，仍可独立运行。
+- 插件已迁移到 opencode 2.x 的 V2 插件 API（默认导出 `{ id, setup }`，`setup` 返回清理函数；V1 函数式插件在 2.x 中不会被调用）；如需 v1，请使用历史版本。额度条本体（Python 程序）不受影响，仍可独立运行。
 - 主题修改即时生效：在设置中切换 auto/light/dark 后，额度条配色立即更新，无需重启。
 - 独立运行（无插件）时切换走直写模式，提示文案会注明"直写模式"。

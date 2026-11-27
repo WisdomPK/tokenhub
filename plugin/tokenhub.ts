@@ -1,19 +1,22 @@
 /**
- * TokenHub v3 — opencode 插件（本地控制 API + 额度条生命周期托管）
+ * TokenHub v3 — opencode V2 插件（本地控制 API + 额度条生命周期托管）
  *
- * 约束（spec §5 / plan Task C）：
+ * 适配：opencode 2.x 插件 API。V2 的插件默认导出 { id, setup }，setup 返回
+ * 清理函数；V1 的函数式插件（返回 hooks 对象）在 V2 中不会被调用。
+ *
+ * 约束：
  *  - 仅使用 node:* 内建模块；不依赖 Bun.* / $ / 任何 npm 包。
- *  - 纯可擦除 TS（无 enum/namespace/参数属性），node v24 类型剥离可直接 import。
- *  - 模块顶层无副作用（全部逻辑在插件函数内 try/catch），加载失败绝不影响 opencode 启动。
+ *  - 纯可擦除 TS（无 enum/namespace/参数属性），Node 类型剥离可直接 import。
+ *  - 模块顶层无副作用（全部逻辑在 setup 内 try/catch），加载失败绝不影响 opencode 启动。
  *
- * 加载语义（v1.18.32 server bundle 实证）：
- *  - PluginLoader.load → `await import(row.entry)`（file:// URL，Node 原生类型剥离）。
- *  - applyPlugin：先试 v2（mod.default 对象含 server()，文件插件须带 id）；
- *    否则 legacy 路径遍历模块【全部】命名导出，每个导出值必须本身是函数，
- *    以 fn(input, options) 调用，返回值收集为 hooks（dispose/config/event 会被调用）。
- *  → 本文件只能有【一个】导出；导出第二个函数会导致插件体被执行两次（双 server/双 spawn）。
+ * V2 加载语义（packages/core/src/plugin/module.ts 实证）：
+ *  - 默认导出必须是 { id, setup } 或 { id, effect }；Plugin.define 只是恒等函数，
+ *    因此这里用 `import type` 只取类型，运行时不依赖 @opencode/plugin 的解析。
+ *  - 独立 .ts 文件仍被 auto-discovery 接纳（legacy standalone server source）。
+ *  - setup 返回的清理函数在插件卸载/热重载时执行；钩子注册随插件作用域自动回收。
  */
 
+import type { Plugin } from "@opencode/plugin";
 import { spawn, type ChildProcess } from "node:child_process";
 import {
   createServer,
@@ -33,10 +36,9 @@ import {
 } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { homedir } from "node:os";
-import { fileURLToPath } from "node:url";
 import { randomBytes } from "node:crypto";
 
-const VERSION = "3.0.0";
+const VERSION = "3.1.0";
 const AUTH_FIELD = "opencode-go";
 const KEY_PREFIXES = ["sk-", "oc_sk_"] as const;
 
@@ -46,66 +48,12 @@ function isValidKey(key: string): boolean {
 }
 const MAX_BODY_BYTES = 4096;
 const BACKUP_KEEP = 5;
-/** auth.json 同名派生文件标签（备份 / 写入临时 / 恢复临时）。 */
-const BACKUP_TAG = ".tokenhub.bak-";
-const TMP_TAG = ".tokenhub.tmp-";
-const RESTORE_TMP_TAG = ".tokenhub.restoretmp-";
 
-type PluginInput = {
-  serverUrl?: URL | string;
-  directory?: string;
-  /** 显式配置的 auth.json 路径；存在时优先于环境变量与自动发现。 */
-  authPath?: string;
-  [key: string]: unknown;
-};
-
-type SwitchResult = { ok: boolean; method: "api" | "file"; error?: string };
-
-/** 宿主认证 API 的结果分类：只有 timeout 需要核对文件，只有 unreachable 允许直写。 */
-type ApiSwitchOutcome =
-  | { kind: "ok" }
-  | { kind: "timeout" }
-  | { kind: "unreachable" }
-  | { kind: "rejected"; detail: string };
-
-/** 异常文本化（与 Python 端 str(exc) 等价）。 */
-function errText(e: unknown): string {
-  return e instanceof Error ? e.message : String(e);
-}
-
-/** auth.json 的同目录派生文件名（标签 + 8 位随机 hex），供原子替换与恢复使用。 */
-function siblingName(target: string, tag: string): string {
-  return `${target}${tag}${randomBytes(4).toString("hex")}`;
-}
-
-/** 去掉 UTF-8 BOM 前缀（外部工具如 PowerShell 可能写入 BOM）。 */
-function stripBom(raw: string): string {
-  return raw.charCodeAt(0) === 0xfeff ? raw.slice(1) : raw;
-}
-
-/** 是否为「对象且含 opencode-go 字段」的 auth.json 内容。 */
-function hasAuthField(value: unknown): boolean {
-  return (
-    !!value &&
-    typeof value === "object" &&
-    !Array.isArray(value) &&
-    !!(value as Record<string, unknown>)[AUTH_FIELD]
-  );
-}
-
-/** 恢复失败的提示：只有备份确实存在时才在文案里引用备份路径。 */
-function restoreFailedHint(backupPath: string | null, detail?: string): string {
-  if (backupPath && existsSync(backupPath)) {
-    return `恢复失败，状态待确认；备份位于 ${backupPath}`;
-  }
-  return detail === undefined
-    ? "恢复失败，状态待确认"
-    : `恢复失败，状态待确认（${detail}）`;
-}
+type SwitchResult = { ok: boolean; method: "file"; error?: string };
 
 /**
  * exe 路径解析（TH-06）：TOKENHUB_EXE 显式覆盖 → 正式安装目录
- * （%LOCALAPPDATA%\TokenHub）→ 开发目录（仅当安装缺失时回退）。
+ * （%LOCALAPPDATA%\TokenHub）→ 仓库开发目录（插件同级的 ../dist）。
  * 正式安装优先于开发产物，避免开发目录存在时误用旧版本。
  */
 function resolveExePath(): string | null {
@@ -114,8 +62,7 @@ function resolveExePath(): string | null {
     process.env.LOCALAPPDATA
       ? join(process.env.LOCALAPPDATA, "TokenHub", "TokenHub.exe")
       : undefined,
-    // 开发目录：插件直接从仓库加载时，取仓库根的 dist/TokenHub.exe
-    fileURLToPath(new URL("../dist/TokenHub.exe", import.meta.url)),
+    join(import.meta.dirname, "..", "dist", "TokenHub.exe"),
   ];
   for (const c of candidates) {
     if (!c) continue;
@@ -130,51 +77,59 @@ function resolveExePath(): string | null {
 
 /** 读取 JSON 文件并容忍 UTF-8 BOM（外部工具如 PowerShell 可能写入 BOM）。 */
 function readJsonFile(path: string): unknown {
-  return JSON.parse(stripBom(readFileSync(path, "utf8")));
+  let raw = readFileSync(path, "utf8");
+  if (raw.charCodeAt(0) === 0xfeff) raw = raw.slice(1);
+  return JSON.parse(raw);
 }
 
 /**
  * auth.json 路径解析（spec §3.2）：
- *   显式配置 override → OPENCODE_AUTH_PATH(测试) → 自动发现
- *   （XDG_DATA_HOME → ~/.local/share → ~/.opencode）。
- * 显式指定即唯一目标：override / 环境路径即使不存在或损坏也不回退到其他候选；
- * 仅在两者都未指定时才按“存在且包含 opencode-go 字段 → 首个存在 → 首项”自动发现。
+ * OPENCODE_AUTH_PATH(测试) → XDG_DATA_HOME → ~/.local/share → ~/.opencode；
+ * 优先选择"存在且包含 opencode-go 字段"的文件；都不存在则用第 1 项。
+ * opencode 2.x 仍沿用同一路径与 {"opencode-go":{"type":"api","key":...}} 结构。
  */
-function resolveOpencodeAuthPath(override?: string | null): string {
-  if (typeof override === "string" && override.length > 0) return override;
-  const envPath = process.env.OPENCODE_AUTH_PATH;
-  if (envPath) return envPath;
+function resolveAuthPath(): string {
   const candidates: string[] = [];
+  const envPath = process.env.OPENCODE_AUTH_PATH;
+  if (envPath) candidates.push(envPath);
   const xdg = process.env.XDG_DATA_HOME;
   if (xdg) candidates.push(join(xdg, "opencode", "auth.json"));
   const home = homedir();
   candidates.push(join(home, ".local", "share", "opencode", "auth.json"));
   candidates.push(join(home, ".opencode", "auth.json"));
 
-  // 一次遍历：既记首个存在的文件，也优先返回「含 opencode-go 字段」者
-  let firstExisting: string | null = null;
+  const existing: string[] = [];
   for (const c of candidates) {
-    let exists = false;
-    let parsed: unknown;
     try {
-      exists = existsSync(c);
-      if (exists) parsed = readJsonFile(c);
+      if (existsSync(c)) existing.push(c);
     } catch {
-      /* 解析失败：仍算存在，但不作为优先项 */
+      /* ignore */
     }
-    if (!exists) continue;
-    if (firstExisting === null) firstExisting = c;
-    if (hasAuthField(parsed)) return c;
   }
-  if (firstExisting !== null) return firstExisting;
-  return candidates[0];
+  if (existing.length === 0) return candidates[0];
+  for (const c of existing) {
+    try {
+      const parsed = readJsonFile(c);
+      if (
+        parsed &&
+        typeof parsed === "object" &&
+        !Array.isArray(parsed) &&
+        (parsed as Record<string, unknown>)[AUTH_FIELD]
+      ) {
+        return c;
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+  return existing[0];
 }
 
 /** 备份保留最近 N 份，清理更旧的 */
 function pruneBackups(target: string, keep: number): void {
   try {
     const dir = dirname(target);
-    const prefix = basename(target) + BACKUP_TAG;
+    const prefix = basename(target) + ".tokenhub.bak-";
     const entries = readdirSync(dir)
       .filter((n) => n.startsWith(prefix))
       .sort()
@@ -205,20 +160,24 @@ function tryRestoreAuthFile(
   backupPath: string | null,
   existed: boolean,
 ): { ok: boolean; hint?: string } {
+  const failMsg = (): string =>
+    existsSync(backupPath ?? "")
+      ? `恢复失败，状态待确认；备份位于 ${backupPath}`
+      : "恢复失败，状态待确认";
   if (backupPath && existsSync(backupPath)) {
     let backupBytes: Buffer;
     try {
       backupBytes = readFileSync(backupPath);
     } catch {
-      return { ok: false, hint: restoreFailedHint(backupPath) };
+      return { ok: false, hint: failMsg() };
     }
     // 备份必须可解析（不可解析 → 明确失败，不判成功）
     try {
-      JSON.parse(stripBom(backupBytes.toString("utf8")));
+      JSON.parse(backupBytes.toString("utf8").replace(/^\uFEFF/, ""));
     } catch {
-      return { ok: false, hint: restoreFailedHint(backupPath) };
+      return { ok: false, hint: failMsg() };
     }
-    const tmp = siblingName(target, RESTORE_TMP_TAG);
+    const tmp = `${target}.tokenhub.restoretmp-${randomBytes(4).toString("hex")}`;
     try {
       copyFileSync(backupPath, tmp);
       renameSync(tmp, target);
@@ -228,14 +187,22 @@ function tryRestoreAuthFile(
       } catch {
         /* ignore */
       }
-      return { ok: false, hint: restoreFailedHint(backupPath, errText(e)) };
+      return {
+        ok: false,
+        hint: existsSync(backupPath)
+          ? `恢复失败，状态待确认；备份位于 ${backupPath}`
+          : `恢复失败，状态待确认（${e instanceof Error ? e.message : String(e)}）`,
+      };
     }
     try {
-      if (readFileSync(target).equals(backupBytes)) return { ok: true };
+      const nowBytes = readFileSync(target);
+      if (nowBytes.equals(backupBytes)) {
+        return { ok: true };
+      }
     } catch {
       /* fallthrough */
     }
-    return { ok: false, hint: restoreFailedHint(backupPath) };
+    return { ok: false, hint: failMsg() };
   }
   if (!existed) {
     try {
@@ -244,30 +211,18 @@ function tryRestoreAuthFile(
     } catch {
       /* fallthrough */
     }
+    return { ok: false, hint: "恢复失败，状态待确认" };
   }
   return { ok: false, hint: "恢复失败，状态待确认" };
 }
 
-/** 读取 auth.json 中 opencode-go.key；缺失/损坏返回 null（供超时核对，不写文件）。 */
-function readAuthKey(target: string): string | null {
-  try {
-    const data = readJsonFile(target);
-    if (!data || typeof data !== "object" || Array.isArray(data)) return null;
-    const entry = (data as Record<string, unknown>)[AUTH_FIELD];
-    if (!entry || typeof entry !== "object" || Array.isArray(entry)) return null;
-    const key = (entry as Record<string, unknown>).key;
-    return typeof key === "string" && key.length > 0 ? key : null;
-  } catch {
-    return null;
-  }
-}
-
 /**
  * 直写 auth.json（spec §3.2）：备份 + 临时文件 + rename 原子替换 + 读回校验 + 失败回滚。
- * 仅修改 opencode-go 字段，保留其他键。authPathOverride 显式指定时只写该目标。
+ * 仅修改 opencode-go 字段，保留其他键。V2 插件运行在 server 进程内，不再走 HTTP 切换通道，
+ * 因此切换统一走本文件通道（opencode 2.x 仍读取同一份 auth.json）。
  */
-function writeAuthFile(key: string, authPathOverride?: string): SwitchResult {
-  const target = resolveOpencodeAuthPath(authPathOverride);
+function writeAuthFile(key: string): SwitchResult {
+  const target = resolveAuthPath();
   const dir = dirname(target);
   let data: Record<string, unknown> = {};
   let existed = false;
@@ -286,14 +241,14 @@ function writeAuthFile(key: string, authPathOverride?: string): SwitchResult {
     return {
       ok: false,
       method: "file",
-      error: `读取 auth.json 失败: ${errText(e)}`,
+      error: `读取 auth.json 失败: ${e instanceof Error ? e.message : String(e)}`,
     };
   }
 
   try {
     if (existed) {
       const ts = new Date().toISOString().replace(/[:.]/g, "-");
-      backupPath = target + BACKUP_TAG + ts;
+      backupPath = `${target}.tokenhub.bak-${ts}`;
       copyFileSync(target, backupPath);
       pruneBackups(target, BACKUP_KEEP);
     } else {
@@ -303,13 +258,13 @@ function writeAuthFile(key: string, authPathOverride?: string): SwitchResult {
     return {
       ok: false,
       method: "file",
-      error: `备份 auth.json 失败: ${errText(e)}`,
+      error: `备份 auth.json 失败: ${e instanceof Error ? e.message : String(e)}`,
     };
   }
 
   data[AUTH_FIELD] = { type: "api", key };
 
-  const tmp = siblingName(target, TMP_TAG);
+  const tmp = `${target}.tokenhub.tmp-${randomBytes(4).toString("hex")}`;
   try {
     writeFileSync(tmp, JSON.stringify(data, null, 2), "utf8");
     renameSync(tmp, target);
@@ -323,7 +278,7 @@ function writeAuthFile(key: string, authPathOverride?: string): SwitchResult {
     return {
       ok: false,
       method: "file",
-      error: `写入 auth.json 失败，原账号未受影响: ${errText(e)}`,
+      error: `写入 auth.json 失败，原账号未受影响: ${e instanceof Error ? e.message : String(e)}`,
     };
   }
 
@@ -336,7 +291,7 @@ function writeAuthFile(key: string, authPathOverride?: string): SwitchResult {
     }
   } catch (e) {
     const restore = tryRestoreAuthFile(target, backupPath, existed);
-    const detail = errText(e);
+    const detail = e instanceof Error ? e.message : String(e);
     if (restore.ok) {
       return {
         ok: false,
@@ -353,59 +308,6 @@ function writeAuthFile(key: string, authPathOverride?: string): SwitchResult {
   return { ok: true, method: "file" };
 }
 
-/** fetch 超时（AbortSignal.timeout）在 Node 中表现为 TimeoutError/AbortError。 */
-function isTimeoutError(e: unknown): boolean {
-  const seen = new Set<unknown>();
-  let current: unknown = e;
-  while (current && typeof current === "object" && !seen.has(current)) {
-    seen.add(current);
-    const name = (current as { name?: unknown }).name;
-    if (name === "TimeoutError" || name === "AbortError") return true;
-    current = (current as { cause?: unknown }).cause;
-  }
-  return false;
-}
-
-/**
- * 官方切换通道：PUT {serverUrl}auth/opencode-go，payload {type:"api",key}（F5/C2 实证）。
- * Basic Auth 取 env OPENCODE_SERVER_USERNAME/OPENCODE_SERVER_PASSWORD（无密码则不带 header）。
- * 3s 超时。调用方必须区分四类结果：
- *   - ok：宿主已确认写入；
- *   - timeout：请求可能已被宿主执行，先核对 auth 文件，不能盲目直写；
- *   - unreachable：宿主不可达、未发生写入，才允许降级直写文件；
- *   - rejected：宿主明确返回非 2xx，必须原样报告失败；不触碰 auth 文件。
- */
-async function apiSwitch(
-  serverUrl: URL | string | undefined,
-  key: string,
-): Promise<ApiSwitchOutcome> {
-  if (!serverUrl) return { kind: "unreachable" };
-  try {
-    const base = new URL(serverUrl.toString());
-    base.pathname = "/";
-    base.search = "";
-    base.hash = "";
-    const url = new URL(`auth/${AUTH_FIELD}`, base);
-    const headers: Record<string, string> = { "content-type": "application/json" };
-    const username = process.env.OPENCODE_SERVER_USERNAME ?? "opencode";
-    const password = process.env.OPENCODE_SERVER_PASSWORD;
-    if (password) {
-      headers.authorization = `Basic ${Buffer.from(`${username}:${password}`).toString("base64")}`;
-    }
-    const res = await fetch(url, {
-      method: "PUT",
-      headers,
-      body: JSON.stringify({ type: "api", key }),
-      signal: AbortSignal.timeout(3000),
-    });
-    if (res.ok) return { kind: "ok" };
-    return { kind: "rejected", detail: `HTTP ${res.status}` };
-  } catch (e) {
-    if (isTimeoutError(e)) return { kind: "timeout" };
-    return { kind: "unreachable" };
-  }
-}
-
 function sendJson(res: ServerResponse, code: number, obj: unknown): void {
   try {
     const payload = JSON.stringify(obj);
@@ -419,14 +321,12 @@ function sendJson(res: ServerResponse, code: number, obj: unknown): void {
   }
 }
 
-/** §7.8：按字节累计请求体；超限立即停止拼接（丢弃后续数据），由调用方判定 overflow。 */
-function collectBody(
-  req: IncomingMessage,
-  onDone: (raw: string, overflow: boolean) => void,
-): void {
+/** POST /switch：校验 token + key（sk- 或 oc_sk_ 开头）→ 直写 auth.json */
+function handleSwitch(req: IncomingMessage, res: ServerResponse): void {
   let raw = "";
   let totalBytes = 0;
   let overflow = false;
+  // §7.8：按字节累计；超限立即停止拼接（丢弃后续数据），end 时明确拒绝 413
   req.on("data", (chunk: Buffer) => {
     totalBytes += chunk.length;
     if (totalBytes > MAX_BODY_BYTES) {
@@ -435,100 +335,48 @@ function collectBody(
     }
     raw += chunk.toString("utf8");
   });
-  req.on("end", () => onDone(raw, overflow));
+  req.on("end", () => {
+    void (async () => {
+      if (overflow) {
+        sendJson(res, 413, { ok: false, error: "body too large" });
+        return;
+      }
+      let body: { key?: unknown };
+      try {
+        body = JSON.parse(raw || "{}") as { key?: unknown };
+      } catch {
+        sendJson(res, 400, { ok: false, error: "invalid JSON" });
+        return;
+      }
+      const key = body?.key;
+      if (typeof key !== "string" || !isValidKey(key)) {
+        sendJson(res, 400, { ok: false, error: "key 必须以 sk- 或 oc_sk_ 开头" });
+        return;
+      }
+      const result = writeAuthFile(key);
+      if (result.ok) {
+        sendJson(res, 200, { ok: true, method: "file" });
+      } else {
+        sendJson(res, 200, {
+          ok: false,
+          method: "file",
+          error: result.error ?? "未知错误",
+        });
+      }
+    })().catch((e) => {
+      sendJson(res, 500, {
+        ok: false,
+        error: `switch failed: ${e instanceof Error ? e.message : String(e)}`,
+      });
+    });
+  });
   req.on("error", () => {
     /* ignore */
   });
 }
 
-/**
- * 校验密钥（sk- 或 oc_sk_ 开头）→ API 优先 → 文件兜底。
- * timeout 与 unreachable / rejected 分开处理：
- *   - timeout：只核对目标 auth 文件，确认目标 key 已写入 → 成功；
- *     无法确认 → uncertain，绝不再写一次文件；
- *   - rejected：宿主明确拒绝，直接返回失败（含宿主 HTTP 状态），不触碰 auth 文件；
- *   - unreachable：宿主不可达，才允许文件直写。
- */
-async function respondSwitch(
-  res: ServerResponse,
-  input: PluginInput,
-  raw: string,
-): Promise<void> {
-  let body: { key?: unknown };
-  try {
-    body = JSON.parse(raw || "{}") as { key?: unknown };
-  } catch {
-    sendJson(res, 400, { ok: false, error: "invalid JSON" });
-    return;
-  }
-  const key = body?.key;
-  if (typeof key !== "string" || !isValidKey(key)) {
-    sendJson(res, 400, { ok: false, error: "key 必须以 sk- 或 oc_sk_ 开头" });
-    return;
-  }
-  const outcome = await apiSwitch(input.serverUrl, key);
-  if (outcome.kind === "ok") {
-    sendJson(res, 200, { ok: true, method: "api" });
-    return;
-  }
-  if (outcome.kind === "timeout") {
-    const target = resolveOpencodeAuthPath(input.authPath);
-    if (readAuthKey(target) === key) {
-      // 宿主可能已写入：文件已含目标 key，不重复写文件
-      sendJson(res, 200, { ok: true, method: "api", verified: "auth-file" });
-      return;
-    }
-    sendJson(res, 200, {
-      ok: false,
-      method: "api",
-      uncertain: true,
-      status: "timeout_uncertain",
-      error: "控制接口超时，无法确认切换结果；未再次写入认证文件",
-    });
-    return;
-  }
-  if (outcome.kind === "rejected") {
-    // 宿主明确拒绝：不降级写 auth.json，避免绕过宿主拒绝、造成文件与宿主状态分叉
-    console.warn(
-      `[tokenhub] 宿主接口拒绝切换（${outcome.detail}）；未写入认证文件`,
-    );
-    sendJson(res, 200, {
-      ok: false,
-      status: "host_rejected",
-      error: `宿主接口拒绝（${outcome.detail}）；未写入认证文件`,
-    });
-    return;
-  }
-  // 仅 unreachable：宿主不可达，降级直写 auth.json
-  const result = writeAuthFile(key, input.authPath);
-  if (result.ok) {
-    sendJson(res, 200, { ok: true, method: "file" });
-    return;
-  }
-  sendJson(res, 200, {
-    ok: false,
-    method: "file",
-    error: result.error ?? "未知错误",
-  });
-}
-
-/** POST /switch（token 已在 server 层校验）：读体 → 校验 → 切换。 */
-function handleSwitch(req: IncomingMessage, res: ServerResponse, input: PluginInput): void {
-  collectBody(req, (raw, overflow) => {
-    if (overflow) {
-      sendJson(res, 413, { ok: false, error: "body too large" });
-      return;
-    }
-    void respondSwitch(res, input, raw).catch((e) => {
-      sendJson(res, 500, { ok: false, error: `switch failed: ${errText(e)}` });
-    });
-  });
-}
-
 /** 本地控制 HTTP server（127.0.0.1 随机端口，随机 token） */
-function startControlServer(
-  input: PluginInput,
-): Promise<{ server: Server; port: number; token: string }> {
+function startControlServer(): Promise<{ server: Server; port: number; token: string }> {
   return new Promise((resolve, reject) => {
     const token = randomBytes(16).toString("hex");
     const server = createServer((req, res) => {
@@ -542,7 +390,7 @@ function startControlServer(
         return;
       }
       if (req.method === "POST" && url === "/switch") {
-        handleSwitch(req, res, input);
+        handleSwitch(req, res);
         return;
       }
       sendJson(res, 404, { ok: false, error: "not found" });
@@ -559,84 +407,142 @@ function startControlServer(
   });
 }
 
-/**
- * 插件入口（v1.18.32 legacy 形态：唯一命名导出，async (input) => hooks）。
- * 全部逻辑 try/catch：任何失败仅 console.error("[tokenhub] ...") 并返回空 hooks。
- */
-export const TokenHub = async (input: PluginInput): Promise<Record<string, unknown>> => {
+/** 进程级共享运行时：同一 opencode server 进程内多个插件实例（多窗口/多 location）共用一份。 */
+type SharedRuntime = {
+  server: Server;
+  port: number;
+  token: string;
+  child: ChildProcess | null;
+  refs: number;
+};
+
+let shared: SharedRuntime | null = null;
+
+/** 终止子进程树：PyInstaller onefile 的引导进程与真实应用进程是两个进程，需按树终止。 */
+function killProcessTree(child: ChildProcess): void {
+  if (!child.pid) return;
   try {
-    const { server, port, token } = await startControlServer(input);
-    let child: ChildProcess | null = null;
-
-    if (process.env.TOKENHUB_DISABLE_SPAWN === "1") {
-      console.log("[tokenhub] TOKENHUB_DISABLE_SPAWN=1，跳过 spawn");
-    } else {
-      const exe = resolveExePath();
-      if (!exe) {
-        console.log("[tokenhub] 未找到 TokenHub.exe，跳过 spawn（安全：额度条可独立运行）");
-      } else {
-        try {
-          child = spawn(exe, [], {
-            env: {
-              ...process.env,
-              TOKENHUB_MANAGED: "1",
-              TOKENHUB_CONTROL_PORT: String(port),
-              TOKENHUB_CONTROL_TOKEN: token,
-              TOKENHUB_PARENT_PID: String(process.pid),
-            },
-            stdio: "ignore",
-            windowsHide: true,
-          });
-          child.on("error", (e) => {
-            console.error(`[tokenhub] spawn TokenHub.exe 失败: ${e.message}`);
-            child = null;
-          });
-          console.log(`[tokenhub] 已启动 TokenHub.exe（控制端口 ${port}）`);
-        } catch (e) {
-          console.error(
-            `[tokenhub] spawn TokenHub.exe 失败: ${errText(e)}`,
-          );
-          child = null;
-        }
-      }
+    if (process.platform === "win32") {
+      spawn("taskkill", ["/PID", String(child.pid), "/T", "/F"], {
+        stdio: "ignore",
+        windowsHide: true,
+      }).on("error", () => {
+        /* ignore */
+      });
+      return;
     }
+  } catch {
+    /* fallthrough */
+  }
+  try {
+    child.kill();
+  } catch {
+    /* ignore */
+  }
+}
 
-    const hooks: Record<string, unknown> = {
-      _tokenhubControl: { port, token },
-      // TH-06/TH-03：暴露辅助函数供冒烟测试断言（不新增命名导出，
-      // 保持 legacy 加载器"仅一个命名导出"的约束）
-      _tokenhubResolveExe: resolveExePath,
-      _tokenhubResolveAuthPath: resolveOpencodeAuthPath,
-      _tokenhubRestoreAuthFile: tryRestoreAuthFile,
-      dispose: () => {
-        try {
-          server.close();
-        } catch (e) {
-          console.error(
-            `[tokenhub] 关闭控制服务器失败: ${errText(e)}`,
-          );
-        }
-        if (child) {
-          try {
-            child.kill();
-          } catch (e) {
-            console.error(
-              `[tokenhub] 终止 TokenHub.exe 失败: ${errText(e)}`,
-            );
-          }
-        }
-        console.log("[tokenhub] disposed");
+/** 拉起 TokenHub.exe；失败仅记录日志，返回 null（安全：额度条可独立运行）。 */
+function spawnTokenHub(port: number, token: string): ChildProcess | null {
+  if (process.env.TOKENHUB_DISABLE_SPAWN === "1") {
+    console.log("[tokenhub] TOKENHUB_DISABLE_SPAWN=1，跳过 spawn");
+    return null;
+  }
+  const exe = resolveExePath();
+  if (!exe) {
+    console.log("[tokenhub] 未找到 TokenHub.exe，跳过 spawn（安全：额度条可独立运行）");
+    return null;
+  }
+  try {
+    const child = spawn(exe, [], {
+      env: {
+        ...process.env,
+        TOKENHUB_MANAGED: "1",
+        TOKENHUB_CONTROL_PORT: String(port),
+        TOKENHUB_CONTROL_TOKEN: token,
+        TOKENHUB_PARENT_PID: String(process.pid),
       },
-    };
-
-    console.log(
-      `[tokenhub] 控制 API 就绪: http://127.0.0.1:${port} token=${token.slice(0, 4)}…（密钥不出现在日志）`,
-    );
-    return hooks;
+      stdio: "ignore",
+      windowsHide: true,
+    });
+    child.on("error", (e) => {
+      console.error(`[tokenhub] spawn TokenHub.exe 失败: ${e.message}`);
+    });
+    console.log(`[tokenhub] 已启动 TokenHub.exe（控制端口 ${port}）`);
+    return child;
   } catch (e) {
     console.error(
-      `[tokenhub] 初始化失败（不影响 opencode 启动）: ${errText(e)}`,
+      `[tokenhub] spawn TokenHub.exe 失败: ${e instanceof Error ? e.message : String(e)}`,
     );
-    return {};
+    return null;
   }
-};
+}
+
+/**
+ * V2 插件入口（default export { id, setup }）。
+ * setup 全部逻辑 try/catch：任何失败仅 console.error("[tokenhub] ...") 并返回（无清理函数），
+ * 绝不影响 opencode 启动。返回的清理函数供 V2 在卸载/热重载时回收控制端口与子进程。
+ * 清理函数上附带 control/resolveExe/restoreAuthFile，供冒烟测试断言（不影响 V2 契约）。
+ *
+ * V2 会按 location 多次加载同一插件（桌面多窗口/多项目）：进程级单例 + 引用计数保证
+ * 只起一份控制端口与 TokenHub.exe，最后一个实例卸载时才回收，避免互相误杀。
+ */
+export default {
+  id: "tokenhub",
+  async setup(_ctx) {
+    let disposed = false;
+    try {
+      if (!shared) {
+        const started = await startControlServer();
+        shared = {
+          ...started,
+          child: spawnTokenHub(started.port, started.token),
+          refs: 0,
+        };
+        console.log(
+          `[tokenhub] 控制 API 就绪: http://127.0.0.1:${started.port} token=${started.token.slice(0, 4)}…（密钥不出现在日志）`,
+        );
+      }
+
+      const rt = shared;
+      rt.refs += 1;
+
+      return Object.assign(
+        () => {
+          if (disposed) return;
+          disposed = true;
+          rt.refs -= 1;
+          if (rt.refs > 0 || shared !== rt) return; // 其他实例仍在使用
+          shared = null;
+          try {
+            rt.server.close();
+          } catch (e) {
+            console.error(
+              `[tokenhub] 关闭控制服务器失败: ${e instanceof Error ? e.message : String(e)}`,
+            );
+          }
+          if (rt.child) {
+            try {
+              killProcessTree(rt.child);
+            } catch (e) {
+              console.error(
+                `[tokenhub] 终止 TokenHub.exe 失败: ${e instanceof Error ? e.message : String(e)}`,
+              );
+            }
+          }
+          console.log("[tokenhub] disposed");
+        },
+        {
+          // 测试辅助（不改变清理函数契约）
+          control: { port: rt.port, token: rt.token },
+          resolveExe: resolveExePath,
+          restoreAuthFile: tryRestoreAuthFile,
+        },
+      );
+    } catch (e) {
+      console.error(
+        `[tokenhub] 初始化失败（不影响 opencode 启动）: ${e instanceof Error ? e.message : String(e)}`,
+      );
+      return;
+    }
+  },
+} satisfies Plugin;
