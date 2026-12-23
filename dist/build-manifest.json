@@ -1,8 +1,8 @@
 {
-  "source_commit": "0894049b94995c6952011bc4b5f61bca4f9fb590",
+  "source_commit": "70140c6d47c414b839bf7c3cc6e8d538a9b91db3",
   "source_dirty": false,
-  "python": "3.13.12",
-  "pyinstaller": "6.21.0",
-  "exe_sha256": "f5366f55cc98261c53022f588195583abaec80b13500fd80156e63231fa9a95e",
-  "built_at": "2026-10-29T06:10:15Z"
+  "python": "3.13.15",
+  "pyinstaller": "6.22.3",
+  "exe_sha256": "c2040a6cc089829e5a259d88363cf1746dc6af317a6649af3ea7661bebe057b5",
+  "built_at": "2026-12-23T14:08:11Z"
 }
