@@ -12,7 +12,14 @@ sys.path.insert(
     0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src")
 )
 
-from window_tracker import PROCESS_NAME, Rect, WindowTracker, set_dpi_awareness
+from window_tracker import (
+    PROCESS_NAME,
+    PROCESS_NAMES,
+    Rect,
+    WindowTracker,
+    _process_name_matches,
+    set_dpi_awareness,
+)
 
 
 class RectTest(unittest.TestCase):
@@ -231,6 +238,23 @@ class BarGeometryTest(unittest.TestCase):
 class ConstantsTest(unittest.TestCase):
     def test_process_name_default(self):
         self.assertEqual(PROCESS_NAME, "OpenCode.exe")
+
+    def test_process_names_cover_v1_and_v2_desktop(self):
+        self.assertEqual(PROCESS_NAMES, ("OpenCode.exe", "opencode-desktop.exe"))
+
+    def test_process_name_matches_both_executables(self):
+        self.assertTrue(_process_name_matches("OpenCode.exe"))
+        self.assertTrue(_process_name_matches("opencode-desktop.exe"))
+        self.assertTrue(_process_name_matches("OPENCODE-DESKTOP.EXE"))
+        self.assertTrue(_process_name_matches(r"C:\Program Files\opencode\opencode-desktop.exe"))
+        self.assertFalse(_process_name_matches("opencode-cli.exe"))
+        self.assertFalse(_process_name_matches("TokenHub.exe"))
+        self.assertFalse(_process_name_matches(""))
+
+    def test_process_name_override_extends_match_set(self):
+        with mock.patch("window_tracker.PROCESS_NAME", "custom-open.exe"):
+            self.assertTrue(_process_name_matches("custom-open.exe"))
+            self.assertTrue(_process_name_matches("opencode-desktop.exe"))
 
     def test_set_dpi_awareness_never_raises(self):
         set_dpi_awareness()  # silent no-op on failure is the contract

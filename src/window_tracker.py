@@ -24,9 +24,25 @@ from dataclasses import dataclass
 # Tunables
 # ---------------------------------------------------------------------------
 
-#: Executable name (case-insensitive) of the desktop opencode window to track.
-#: Configurable by reassigning this module constant before use.
+#: Executable names (case-insensitive) of the desktop opencode window to track.
+#: opencode 1.x–2.4 used "OpenCode.exe"; opencode 2.6+ (Rune desktop) uses
+#: "opencode-desktop.exe". Both are matched so the hotzone follows the window.
+#: Reassign this tuple (or PROCESS_NAME) before use to add custom names.
+PROCESS_NAMES = ("OpenCode.exe", "opencode-desktop.exe")
+
+#: Legacy single-name constant kept for backward compatibility (and tests).
+#: Reassigning it adds a custom tracked executable name.
 PROCESS_NAME = "OpenCode.exe"
+
+
+def _process_name_matches(image_name: str) -> bool:
+    """True when `image_name` (e.g. 'opencode-desktop.exe') is a tracked opencode executable."""
+    if not image_name:
+        return False
+    targets = {n.lower() for n in PROCESS_NAMES if n}
+    if PROCESS_NAME:
+        targets.add(PROCESS_NAME.lower())
+    return os.path.basename(image_name).lower() in targets
 
 # ---------------------------------------------------------------------------
 # Win32 plumbing
@@ -206,12 +222,13 @@ class WindowTracker:
     # -- discovery ----------------------------------------------------------
 
     def find_opencode_window(self) -> int | None:
-        """Return the hwnd of the largest visible, non-minimized window owned by PROCESS_NAME.
+        """Return the hwnd of the largest visible, non-minimized window owned by a tracked process.
 
         Enumerates top-level windows, keeps those that are visible, NOT
         minimized (IsIconic; a minimized window must not be tracked — its
         rect is off-screen and its hotzone must not respond), and whose
-        process image name matches PROCESS_NAME (case-insensitive), and
+        process image name matches PROCESS_NAMES (case-insensitive; covers
+        both "OpenCode.exe" and "opencode-desktop.exe"), and
         returns the one with the largest area (multi-window processes, e.g.
         hidden splash + main window, resolve to the main window).
         Returns None when nothing matches or on API failure.
@@ -262,7 +279,7 @@ class WindowTracker:
             return False
 
     def is_opencode_running(self) -> bool:
-        """True if a PROCESS_NAME process (case-insensitive) currently exists.
+        """True if a tracked PROCESS_NAMES process (case-insensitive) currently exists.
 
         用 CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS) 枚举进程名判断——
         最小化/隐藏窗口不影响该判定（用于"进程在运行就不落屏幕顶边回退"）。
@@ -276,10 +293,9 @@ class WindowTracker:
                 return False
             entry = _PROCESSENTRY32W()
             entry.dwSize = ctypes.sizeof(_PROCESSENTRY32W)
-            target = PROCESS_NAME.lower()
             ok = _kernel32.Process32FirstW(snapshot, ctypes.byref(entry))
             while ok:
-                if entry.szExeFile.lower() == target:
+                if _process_name_matches(entry.szExeFile):
                     return True
                 ok = _kernel32.Process32NextW(snapshot, ctypes.byref(entry))
             return False
@@ -424,7 +440,7 @@ class WindowTracker:
                 size = wintypes.DWORD(32768)
                 if not _kernel32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size)):
                     return False
-                return os.path.basename(buf.value).lower() == PROCESS_NAME.lower()
+                return _process_name_matches(buf.value)
             finally:
                 _kernel32.CloseHandle(h)
         except Exception:
